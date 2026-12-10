@@ -1,11 +1,19 @@
 param(
-  [Parameter(Mandatory = $true)][string]$Repo,      # owner/name
-  [ValidateSet("private", "public")][string]$Visibility = "private"
+  [string]$Repo,      # owner/name
+  [ValidateSet("private", "public")][string]$Visibility
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $Repo) {
+  $Repo = (Read-Host "GitHub repo (owner/name, e.g. yourname/SaveInstancePro)").Trim()
+}
 $owner, $name = $Repo.Split("/")
 if (-not $owner -or -not $name) { throw "Repo must be owner/name" }
+
+if (-not $Visibility) {
+  $visInput = (Read-Host "Visibility (public/private) [public - needed for game:HttpGet loadstring]").Trim().ToLower()
+  if ($visInput -eq "private") { $Visibility = "private" } else { $Visibility = "public" }
+}
 
 $secure = Read-Host -AsSecureString "GitHub PAT (Contents + Administration write)"
 $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -14,6 +22,7 @@ try {
 } finally {
   [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
 }
+if (-not $token) { throw "GitHub PAT cannot be empty" }
 
 $headers = @{
   Authorization          = "Bearer $token"
@@ -36,6 +45,9 @@ git remote add origin "https://$owner`:$token@github.com/$owner/$name.git"
 git push -u origin HEAD:main
 git remote set-url origin "https://github.com/$owner/$name.git"
 
+$loadstring = ("loadstring(game:HttpGet(`"https://raw.githubusercontent.com/{0}/main/SaveInstancePro.lua`"))()" -f $Repo)
+try { Set-Clipboard -Value $loadstring } catch {}
+
 Write-Host ""
-Write-Host "loadstring:"
-Write-Host ("loadstring(game:HttpGet(`"https://raw.githubusercontent.com/{0}/main/SaveInstancePro.lua`"))()" -f $Repo)
+Write-Host "loadstring (copied to clipboard):"
+Write-Host $loadstring
