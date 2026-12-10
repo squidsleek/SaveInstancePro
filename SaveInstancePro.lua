@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	SaveInstance Pro — v1.1.0
+	SaveInstance Pro — v1.4.0
 	Decompile-first client-surface export for a Roblox client session.
 
 	Pipeline, in order:
@@ -23,10 +23,21 @@
 		SIP.run("full", { traffic = true }) -- + a 30s remote-traffic capture
 		SIP.sourcesOnly()                  -- just the decompiled tree
 		SIP.trafficOnly(15)                -- just the capture window
+
+	Merged from UniversalSynSaveInstance: its parameter contract (ignore rules,
+	per-class script handling, character isolation, not-archivable and default
+	property handling) and its warning that terrain and oversized MeshParts are
+	what actually break dumps. Not merged: its 66 KB serializer and its two remote
+	loadstrings. Those are failure surfaces, not features.
+
+	One thing the merge made obvious: Nexomia exports decompile(), getinstances()
+	and getnilinstances() but no saveinstance(). So the dump stage runs a provider
+	chain — native saver first, the upstream serializer second — and the sources
+	stage has an executor-side decompile fallback for when the bridge is down.
 ]]
 
 local SIP = {}
-SIP.Version = "1.2.0"
+SIP.Version = "1.4.0"
 
 local ASSET_CAP = 5000
 local REMOTE_CAP = 2000
@@ -56,6 +67,20 @@ local FS = {
 	clipboard = resolve("setclipboard"),
 }
 
+-- Nexomia's listfiles() requires a string and rejects "/", so every call goes
+-- through "" for the workspace root. Returns {} instead of erroring so the file
+-- diff never takes down a run.
+if type(FS.list) == "function" then
+	local rawList = FS.list
+	FS.list = function(folder)
+		local ok, entries = pcall(rawList, folder or "")
+		if ok and type(entries) == "table" then
+			return entries
+		end
+		return {}
+	end
+end
+
 SIP.Bridge = {
 	url = resolve("SIP_BRIDGE") or "http://localhost:16384",
 	timeout = 180,
@@ -67,14 +92,86 @@ SIP.Bridge = {
 	pullArchive = false,
 }
 
+-- Dump contract. Same key names saveinstance() actually reads, with the safe
+-- defaults UniversalSynSaveInstance ships: ignore non-archivable, ignore default
+-- properties, drop player characters, keep terrain/MeshPart sizes intact.
+SIP.Dump = {
+	Mode = "full",
+	noscripts = false,
+	nonscripts = false,
+	scriptcache = true,
+	decompile = false,
+	DecompileTimeout = 10,
+	IgnoreNotArchivable = true,
+	IgnoreDefaultProperties = true,
+	IgnoreSpecialProperties = false,
+	SavePlayers = false,
+	RemovePlayerCharacters = true,
+	SaveNonCreatable = false,
+	NilInstances = false,
+	IsolateLocalPlayer = false,
+	IsolateStarterPlayer = false,
+	Clipboard = false,
+	showstatus = true,
+	IgnoreList = {},
+	DecompileIgnore = {},
+	ExtraInstances = {},
+}
+
 SIP.Presets = {
 	map = { Mode = "full", noscripts = true, nonscripts = false, decompile = false },
 	full = { Mode = "full", noscripts = false, nonscripts = false, decompile = false },
-	deep = { Mode = "full", noscripts = false, nonscripts = false, decompile = true },
+	deep = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, DecompileTimeout = 20 },
 	scripts = { Mode = "optimized", noscripts = false, nonscripts = true, decompile = true },
 	assets = { Mode = "optimized", noscripts = true, nonscripts = true, decompile = false },
+	nilinstances = { Mode = "full", noscripts = true, nonscripts = false, decompile = false, NilInstances = true, SavePlayers = true, RemovePlayerCharacters = false },
 	traffic = { Mode = "full", noscripts = true, nonscripts = false, decompile = false, traffic = true, trafficWindow = 30 },
 }
+
+-- ── capabilities ──────────────────────────────────────────────────────────
+-- One cheap probe before any work. Tells you what this executor can actually
+-- do instead of failing halfway through a dump.
+
+SIP.Capabilities = {
+	required = {
+		writefile = "writefile",
+		readfile = "readfile",
+		isfile = "isfile",
+		listfiles = "listfiles",
+	},
+	optional = {
+		saveinstance = "saveinstance",
+		synsaveinstance = "synsaveinstance",
+		decompile = "decompile",
+		request = "request",
+		hookmetamethod = "hookmetamethod",
+		getcallingscript = "getcallingscript",
+		getgenv = "getgenv",
+		setclipboard = "setclipboard",
+	},
+}
+
+function SIP.capabilities()
+	local missing, present = {}, {}
+	for name in pairs(SIP.Capabilities.required) do
+		if type(resolve(name)) == "function" then
+			present[#present + 1] = name
+		else
+			missing[#missing + 1] = name
+		end
+	end
+	local optional = {}
+	for name in pairs(SIP.Capabilities.optional) do
+		optional[name] = type(resolve(name)) == "function"
+	end
+	return {
+		ok = #missing == 0,
+		missing = missing,
+		present = present,
+		optional = optional,
+		http = type(resolve("request")) == "function" or type(resolve("http_request")) == "function",
+	}
+end
 
 -- ── encoding ──────────────────────────────────────────────────────────────
 
@@ -177,7 +274,7 @@ SIP.fnv1a = fnv1a
 
 -- ── paths ─────────────────────────────────────────────────────────────────
 
-local pathCache = {}
+local pathCache = setmetatable({}, { __mode = "k" })
 
 local function pathOf(instance, depth)
 	depth = depth or 0
@@ -676,13 +773,14 @@ function SIP.startSpy()
 	if type(hook) ~= "function" then
 		return false, "hookmetamethod unavailable in this executor"
 	end
+	local getMethod = resolve("getnamecallmethod")
 
 	spyStore = { calls = {}, total = 0, truncated = false }
 
 	local ok, original = pcall(function()
 		return hook(game, "__namecall", function(self, ...)
 			if spyActive then
-				local method = getnamecallmethod and getnamecallmethod() or ""
+				local method = if type(getMethod) == "function" then getMethod() else ""
 				if typeof(self) == "Instance" then
 					local class = self.ClassName
 					if (method == "FireServer" or method == "InvokeServer" or method == "FireAllClients")
@@ -816,75 +914,272 @@ end
 
 -- ── dump ──────────────────────────────────────────────────────────────────
 
+local DUMP_EXTENSIONS = { "%.rbxm$", "%.rbxl$", "%.rbxmx$", "%.rbxlx$" }
+
+local function isDumpFile(path)
+	for _, pattern in ipairs(DUMP_EXTENSIONS) do
+		if path:match(pattern) then
+			return true
+		end
+	end
+	return false
+end
+
 local function dumpSignature()
 	if not FS.list then
 		return "unavailable"
 	end
-	local entries = {}
-	for _, file in ipairs(FS.list()) do
-		if file:match("%.rbxm$") or file:match("%.rbxl$") then
-			local size = 0
-			if FS.read then
-				local ok, data = pcall(FS.read, file)
-				if ok and type(data) == "string" then
-					size = #data
+	local entries, seen = {}, {}
+	local folders = { "" }
+	local visited = 0
+
+	while #folders > 0 and visited < 40 do
+		local folder = table.remove(folders)
+		visited += 1
+		for _, file in ipairs(FS.list(folder)) do
+			local path = tostring(file)
+			if not seen[path] then
+				seen[path] = true
+				if isDumpFile(path) then
+					local size = 0
+					if FS.read then
+						local ok, data = pcall(FS.read, path)
+						if ok and type(data) == "string" then
+							size = #data
+						end
+					end
+					entries[#entries + 1] = path .. "@" .. size
+				elseif not path:match("%.") and #folders < 20 then
+					folders[#folders + 1] = path
 				end
 			end
-			entries[#entries + 1] = file .. "@" .. size
 		end
 	end
+
 	table.sort(entries)
 	return table.concat(entries, "|")
 end
 
-function SIP.dump(options)
-	local saver = resolve("saveinstance")
-	if type(saver) ~= "function" then
-		return { ok = false, reason = "saveinstance is not available in this executor" }
+local function coreGuiList()
+	local list = {}
+	for _, name in ipairs({ "CoreGui", "CorePackages" }) do
+		local ok, service = pcall(game.GetService, game, name)
+		if ok and typeof(service) == "Instance" then
+			list[#list + 1] = service
+		end
+	end
+	return list
+end
+
+-- Saver chain. Nexomia exposes no saveinstance(), so a dump has to come from
+-- somewhere else. Order matters: a native saver is always better than a remote
+-- one, and both are better than telling the user nothing happened.
+SIP.Saver = {
+	order = { "saveinstance", "synsaveinstance" },
+	-- Upstream fallback. The official luau/ org repo 404s; this fork still serves
+	-- a working serializer. It self-executes on load and writes to the workspace.
+	ussiUrl = "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/Tools/saveinstance_indented.luau",
+	ussiWait = 180,
+	nativeWait = 10,
+	-- The upstream serializer is slow, needs a source patch for Content
+	-- properties, and can stall a very large place past the bridge heartbeat.
+	-- Opt in when there is no native saver and you need the file anyway.
+	allowUssi = false,
+}
+
+local function resolveSaver()
+	for _, name in ipairs(SIP.Saver.order) do
+		local fn = resolve(name)
+		if type(fn) == "function" then
+			return fn, name
+		end
+	end
+	return nil, nil
+end
+
+local function loadUssi(payload)
+	local source = httpGet(SIP.Saver.ussiUrl)
+	if not source or source == "" then
+		return nil, "ussi fetch failed"
 	end
 
-	local before = dumpSignature()
+	-- Current clients expose Content properties as Content userdata, not strings.
+	-- The upstream Content descriptor assumes a string and dies inside gsub, so
+	-- the source gets one narrow edit before it is compiled. Also convert the
+	-- trailing debug self-call into a return when present so our payload applies.
+	local patches = 0
+	source = source:gsub("Descriptors%.string%(raw, true%)", function()
+		patches += 1
+		return "Descriptors.string(tostring(raw), true)"
+	end)
+	source = source:gsub("synsaveinstance%({%s*__DEBUG_MODE%s*=%s*true%s*}%)", function()
+		patches += 1
+		return "return synsaveinstance"
+	end)
+
+	local fn, err = loadstring(source, "ussi")
+	if type(fn) ~= "function" then
+		return nil, "ussi compile failed: " .. tostring(err)
+	end
+	task.spawn(function()
+		local ok, res = pcall(fn)
+		if not ok then
+			warn("[SIP] ussi run failed: " .. tostring(res))
+			return
+		end
+		if type(res) == "function" then
+			local runOk, runErr = pcall(res, payload)
+			if not runOk then
+				warn("[SIP] ussi run failed: " .. tostring(runErr))
+			end
+		end
+	end)
+	return true, patches
+end
+
+local function dumpPayload(options)
 	local payload = {
-		Mode = options.Mode,
-		noscripts = options.noscripts,
-		nonscripts = options.nonscripts,
-		decompile = options.decompile,
-		showstatus = true,
-		ignore = { game:GetService("CoreGui") },
+		Mode = options.Mode or SIP.Dump.Mode,
+		noscripts = options.noscripts == true,
+		nonscripts = options.nonscripts == true,
+		scriptcache = options.scriptcache ~= false,
+		decompile = options.decompile == true,
+		showstatus = options.showstatus ~= false,
+		DecompileTimeout = tonumber(options.DecompileTimeout) or SIP.Dump.DecompileTimeout,
+		IgnoreNotArchivable = if options.IgnoreNotArchivable == nil then SIP.Dump.IgnoreNotArchivable else options.IgnoreNotArchivable == true,
+		IgnoreDefaultProperties = if options.IgnoreDefaultProperties == nil then SIP.Dump.IgnoreDefaultProperties else options.IgnoreDefaultProperties == true,
+		IgnoreSpecialProperties = options.IgnoreSpecialProperties == true,
+		SavePlayers = options.SavePlayers == true,
+		RemovePlayerCharacters = if options.RemovePlayerCharacters == nil then SIP.Dump.RemovePlayerCharacters else options.RemovePlayerCharacters == true,
+		SaveNonCreatable = options.SaveNonCreatable == true,
+		NilInstances = options.NilInstances == true,
+		IsolateLocalPlayer = options.IsolateLocalPlayer == true,
+		IsolateStarterPlayer = options.IsolateStarterPlayer == true,
 	}
 
+	local ignore = coreGuiList()
+	if type(options.ignore) == "table" then
+		for _, value in ipairs(options.ignore) do
+			if typeof(value) == "Instance" then
+				ignore[#ignore + 1] = value
+			end
+		end
+	end
+	payload.ignore = ignore
+
+	local ignoreList = table.clone(SIP.Dump.IgnoreList)
+	if type(options.IgnoreList) == "table" then
+		for _, value in ipairs(options.IgnoreList) do
+			ignoreList[#ignoreList + 1] = value
+		end
+	end
+	if #ignoreList > 0 then
+		payload.IgnoreList = ignoreList
+	end
+
+	if type(options.DecompileIgnore) == "table" and #options.DecompileIgnore > 0 then
+		payload.DecompileIgnore = options.DecompileIgnore
+	end
+	if type(options.ExtraInstances) == "table" and #options.ExtraInstances > 0 then
+		payload.ExtraInstances = options.ExtraInstances
+	end
+
+	return payload
+end
+
+SIP.dumpPayload = dumpPayload
+
+function SIP.dump(options)
+	options = options or {}
+	local before = dumpSignature()
+	local payload = dumpPayload(options)
 	local started = os.clock()
-	local ok, result = pcall(saver, payload)
-	task.wait(1)
-	local after = dumpSignature()
+
+	local source, result, errorText, callOk
+	local patches = 0
+	local saver, saverName = resolveSaver()
+	if saver then
+		source = saverName
+		local ok, res = pcall(saver, payload)
+		callOk = ok
+		if ok then
+			result = if type(res) == "string" then res else nil
+		else
+			errorText = tostring(res)
+		end
+	else
+		source = "none"
+		local allowUssi = if options.allowUssi ~= nil then options.allowUssi == true else SIP.Saver.allowUssi
+		if allowUssi then
+			source = "ussi"
+			local ok, extra = loadUssi(payload)
+			callOk = ok == true
+			if ok then
+				patches = extra
+			else
+				errorText = tostring(extra)
+			end
+		else
+			callOk = false
+			errorText = "no native saver in this executor; set SIP.Saver.allowUssi = true to use the upstream serializer"
+		end
+	end
+
+	-- Native savers finish in about a second on a big place; the remote one has
+	-- to fetch, decompile and serialize, so it gets the long leash. If the call
+	-- itself never happened there is nothing to wait for.
+	local after = before
+	if callOk then
+		local budget = if source == "ussi" then SIP.Saver.ussiWait else SIP.Saver.nativeWait
+		local deadline = os.clock() + math.max(3, budget)
+		while os.clock() < deadline do
+			task.wait(1)
+			after = dumpSignature()
+			if after ~= before then
+				break
+			end
+		end
+	end
+	if after == before then
+		after = dumpSignature()
+	end
 
 	local files = {}
 	if FS.list then
 		local known = {}
 		for entry in string.gmatch(before, "[^|]+") do
-			known[entry:match("^(.-)@")] = true
+			local path, size = entry:match("^(.-)@(.+)$")
+			if path then
+				known[path] = size
+			end
 		end
 		for entry in string.gmatch(after, "[^|]+") do
 			local path, size = entry:match("^(.-)@(.+)$")
-			if path and not known[path] then
+			if path and known[path] ~= size then
 				files[#files + 1] = { path = path, bytes = tonumber(size) or 0 }
 			end
 		end
 	end
 
+	local ok = callOk and #files > 0
 	return {
-		ok = ok and true or false,
-		callOk = ok,
-		result = if type(result) == "string" then result else nil,
-		error = if not ok then tostring(result) else nil,
+		ok = ok,
+		callOk = callOk,
+		source = source,
+		patches = patches,
+		result = result,
+		error = errorText or (if not ok and #files == 0 then "no output file appeared" else nil),
 		elapsedMs = math.floor((os.clock() - started) * 1000),
 		files = files,
 		verified = #files > 0,
 		preset = {
-			mode = options.Mode,
-			noscripts = options.noscripts,
-			nonscripts = options.nonscripts,
-			decompile = options.decompile,
+			mode = payload.Mode,
+			noscripts = payload.noscripts,
+			nonscripts = payload.nonscripts,
+			decompile = payload.decompile,
+			ignoreCount = #payload.ignore,
+			nilInstances = payload.NilInstances,
+			savePlayers = payload.SavePlayers,
 		},
 	}
 end
@@ -971,10 +1266,17 @@ local function report(manifest, jsonPath)
 
 	if manifest.dump.verified then
 		for _, file in ipairs(manifest.dump.files) do
-			lines[#lines + 1] = ("dump %s — %d KB"):format(file.path, math.floor(file.bytes / 1024))
+			lines[#lines + 1] = ("dump via %s — %s (%d KB)"):format(
+				tostring(manifest.dump.source or "saver"),
+				file.path,
+				math.floor(file.bytes / 1024)
+			)
 		end
 	else
-		lines[#lines + 1] = "dump not verified (no new file seen; check executor output)"
+		lines[#lines + 1] = ("dump failed (%s): %s"):format(
+			tostring(manifest.dump.source or "saver"),
+			tostring(manifest.dump.error or "no new file seen")
+		)
 	end
 
 	if jsonPath then
@@ -1074,10 +1376,116 @@ function SIP.collectSources(clientId)
 	return result
 end
 
+-- ── local sources (no bridge) ─────────────────────────────────────────────
+-- Nexomia ships decompile() but no saveinstance(). When the bridge is not
+-- running this is the only way to get readable code out, so it exists as a
+-- fallback rather than the default path: the bridge decompiler is better.
+
+SIP.Local = {
+	maxScripts = 150,
+	maxBytes = 4 * 1024 * 1024,
+	folder = "sip_local_sources",
+	-- Off by default. The bridge decompiler is better and does not block the
+	-- client thread; this path calls decompile() inline, which can stall a big
+	-- place long enough for the connector to miss a heartbeat.
+	enabled = false,
+}
+
+function SIP.localSources(options)
+	options = options or {}
+	local decompileFn = resolve("decompile")
+	if type(decompileFn) ~= "function" then
+		return { ok = false, reason = "decompile is not available in this executor" }
+	end
+	if not FS.write then
+		return { ok = false, reason = "writefile is not available in this executor" }
+	end
+
+	local roots = { game }
+	for _, name in ipairs({ "getnilinstances", "getinstances" }) do
+		local getter = resolve(name)
+		if type(getter) == "function" then
+			local ok, list = pcall(getter)
+			if ok and type(list) == "table" then
+				for _, instance in ipairs(list) do
+					if typeof(instance) == "Instance" then
+						roots[#roots + 1] = instance
+					end
+				end
+			end
+		end
+	end
+
+	local seen, scripts = {}, {}
+	for _, root in ipairs(roots) do
+		local ok, descendants = pcall(root.GetDescendants, root)
+		if ok then
+			for _, instance in ipairs(descendants) do
+				if not seen[instance] then
+					seen[instance] = true
+					local classOk, class = pcall(function()
+						return instance.ClassName
+					end)
+					if classOk and (class == "Script" or class == "LocalScript" or class == "ModuleScript") then
+						scripts[#scripts + 1] = instance
+					end
+				end
+			end
+		end
+	end
+
+	local folder = SIP.Local.folder
+	if type(resolve("makefolder")) == "function" then
+		pcall(resolve("makefolder"), folder)
+	end
+
+	local maxScripts = tonumber(options.maxScripts) or SIP.Local.maxScripts
+	local totalBytes, written, failed = 0, 0, 0
+	local top = {}
+
+	for index = 1, math.min(#scripts, maxScripts) do
+		local script_ = scripts[index]
+		local ok, source = pcall(decompileFn, script_)
+		if ok and type(source) == "string" and #source > 0 and totalBytes < SIP.Local.maxBytes then
+			totalBytes += #source
+			written += 1
+			local path = folder .. "/" .. tostring(script_:GetFullName()):gsub("[^%w%-_%.]", "_") .. ".luau"
+			pcall(FS.write, path, source)
+			top[#top + 1] = { path = script_:GetFullName(), bytes = #source }
+		else
+			failed += 1
+		end
+		if index % 25 == 0 then
+			task.wait()
+		end
+	end
+
+	table.sort(top, function(a, b)
+		return a.bytes > b.bytes
+	end)
+	local trimmed = {}
+	for index = 1, math.min(#top, SCRIPT_TOP) do
+		trimmed[index] = top[index]
+	end
+
+	return {
+		ok = written > 0,
+		source = "executor",
+		count = written,
+		found = #scripts,
+		written = written,
+		failed = failed,
+		totalBytes = totalBytes,
+		folder = folder,
+		archiveUrl = folder,
+		largest = trimmed,
+	}
+end
+
 function SIP.sourcesOnly()
 	local sources = SIP.collectSources()
 	if sources.ok then
-		print(("sources: %d scripts, %d KB — %s"):format(
+		print(("sources: %d scripts, %d KB - %s"):format(
 			sources.count,
 			math.floor(sources.totalBytes / 1024),
 			sources.archiveUrl
@@ -1096,9 +1504,23 @@ function SIP.run(presetName, overrides)
 		end
 	end
 
+	local caps = SIP.capabilities()
+	if not caps.ok then
+		print(("[SIP] missing: %s"):format(table.concat(caps.missing, ", ")))
+	end
+
 	local sources = nil
 	if preset.bridge ~= false then
 		sources = SIP.collectSources(preset.clientId)
+		local useLocal = if preset.localSources ~= nil then preset.localSources == true else SIP.Local.enabled
+		if not sources.ok and useLocal then
+			local local_ = SIP.localSources(preset)
+			if local_.ok then
+				sources = local_
+			else
+				sources.reason = (sources.reason or "bridge unavailable") .. "; " .. tostring(local_.reason)
+			end
+		end
 	end
 
 	local traffic = nil
