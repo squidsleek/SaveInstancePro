@@ -984,7 +984,7 @@ SIP.Saver = {
 	-- The upstream serializer is slow, needs a source patch for Content
 	-- properties, and can stall a very large place past the bridge heartbeat.
 	-- Opt in when there is no native saver and you need the file anyway.
-	allowUssi = false,
+	allowUssi = true,
 }
 
 local function resolveSaver()
