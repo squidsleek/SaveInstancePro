@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	SaveInstance Pro — v1.4.0
+	SaveInstance Pro — v1.5.0
 	Decompile-first client-surface export for a Roblox client session.
 
 	Pipeline, in order:
@@ -37,7 +37,7 @@
 ]]
 
 local SIP = {}
-SIP.Version = "1.4.0"
+SIP.Version = "1.5.0"
 
 local ASSET_CAP = 5000
 local REMOTE_CAP = 2000
@@ -64,8 +64,20 @@ local FS = {
 	write = resolve("writefile"),
 	exists = resolve("isfile"),
 	list = resolve("listfiles"),
+	mkdir = resolve("makefolder"),
 	clipboard = resolve("setclipboard"),
 }
+
+local function ensureDir(path)
+	if type(FS.mkdir) ~= "function" or type(path) ~= "string" or path == "" then
+		return
+	end
+	local acc = ""
+	for part in path:gmatch("[^/\\]+") do
+		acc = if acc == "" then part else (acc .. "/" .. part)
+		pcall(FS.mkdir, acc)
+	end
+end
 
 -- Nexomia's listfiles() requires a string and rejects "/", so every call goes
 -- through "" for the workspace root. Returns {} instead of erroring so the file
@@ -85,6 +97,9 @@ SIP.Bridge = {
 	url = resolve("SIP_BRIDGE") or "http://localhost:16384",
 	timeout = 180,
 	pollInterval = 2,
+	-- Fetch decompiled scripts from the bridge into <GameFolder>/scripts/ and
+	-- seed USSI's scriptcache so the exported .rbxlx embeds all decompiled code.
+	writeScripts = true,
 	-- The archive is a server-side file. Pulling it through the client means
 	-- moving every decompiled byte twice for no gain, so the export stays on
 	-- disk and the script records its URL. Flip to true only if you need the
@@ -100,19 +115,19 @@ SIP.Dump = {
 	noscripts = false,
 	nonscripts = false,
 	scriptcache = true,
-	decompile = false,
+	decompile = true,
 	DecompileTimeout = 10,
 	IgnoreNotArchivable = true,
 	IgnoreDefaultProperties = true,
 	IgnoreSpecialProperties = false,
 	SavePlayers = false,
 	RemovePlayerCharacters = true,
-	SaveNonCreatable = false,
+	SaveNonCreatable = true,
 	NilInstances = false,
-	IsolateLocalPlayer = false,
+	IsolateLocalPlayer = true,
 	IsolateStarterPlayer = false,
 	Clipboard = false,
-	showstatus = true,
+	showstatus = false,
 	IgnoreList = {},
 	DecompileIgnore = {},
 	ExtraInstances = {},
@@ -120,12 +135,12 @@ SIP.Dump = {
 
 SIP.Presets = {
 	map = { Mode = "full", noscripts = true, nonscripts = false, decompile = false },
-	full = { Mode = "full", noscripts = false, nonscripts = false, decompile = false },
-	deep = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, DecompileTimeout = 20 },
+	full = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, IsolateLocalPlayer = true },
+	deep = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, DecompileTimeout = 20, IsolateLocalPlayer = true },
 	scripts = { Mode = "optimized", noscripts = false, nonscripts = true, decompile = true },
 	assets = { Mode = "optimized", noscripts = true, nonscripts = true, decompile = false },
-	nilinstances = { Mode = "full", noscripts = true, nonscripts = false, decompile = false, NilInstances = true, SavePlayers = true, RemovePlayerCharacters = false },
-	traffic = { Mode = "full", noscripts = true, nonscripts = false, decompile = false, traffic = true, trafficWindow = 30 },
+	nilinstances = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, NilInstances = true, SavePlayers = true, RemovePlayerCharacters = false },
+	traffic = { Mode = "full", noscripts = false, nonscripts = false, decompile = true, traffic = true, trafficWindow = 30 },
 }
 
 -- ── capabilities ──────────────────────────────────────────────────────────
@@ -372,15 +387,47 @@ local function round(value)
 	return math.floor(value * 100 + 0.5) / 100
 end
 
+local cachedPlaceName = nil
+
+local function resolvePlaceName()
+	if cachedPlaceName then
+		return cachedPlaceName
+	end
+	local name = game.Name
+	local ok, product = pcall(function()
+		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+	end)
+	if ok and type(product) == "table" and type(product.Name) == "string" and product.Name ~= "" then
+		name = product.Name
+	end
+	cachedPlaceName = name
+	return name
+end
+
+local function sanitize(name)
+	local cleaned = tostring(name):gsub("[^%w%-_ ]", ""):gsub("%s+", "_"):gsub("^_+", ""):gsub("_+$", "")
+	if cleaned == "" then
+		cleaned = "place_" .. tostring(game.PlaceId)
+	end
+	return cleaned
+end
+
+local function exportPaths()
+	local place = sanitize(resolvePlaceName())
+	local folder = ("%s_%d"):format(place, game.PlaceId)
+	return folder, place
+end
+
 function SIP.scan()
 	local started = os.clock()
-	local descendantList = game:GetDescendants()
+	local skipServices = { CoreGui = true, CorePackages = true }
 
 	local classes = {}
 	local remotes = {}
 	local scriptClasses = { Script = 0, LocalScript = 0, ModuleScript = 0 }
 	local readableScripts = 0
 	local assetIds = {}
+	local seenAssets = {}
 	local externalAssets = {}
 	local assetRefs = 0
 	local assetKinds = { rbxassetid = 0, external = 0, bundled = 0, other = 0 }
@@ -390,11 +437,13 @@ function SIP.scan()
 	local partCount = 0
 	local anchoredCount = 0
 	local meshCount = 0
+	local scanned = 0
 
 	local remoteKinds = { RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true }
 
-	for index, instance in ipairs(descendantList) do
-		if index % SCAN_YIELD == 0 then
+	local function visit(instance)
+		scanned += 1
+		if scanned % SCAN_YIELD == 0 then
 			task.wait()
 		end
 
@@ -442,10 +491,13 @@ function SIP.scan()
 						assetRefs += 1
 						assetKinds[asset.kind] = (assetKinds[asset.kind] or 0) + 1
 						if asset.kind == "rbxassetid" and asset.id then
-							if #assetIds < ASSET_CAP then
-								assetIds[#assetIds + 1] = asset.id
-							else
-								assetTruncated = true
+							if not seenAssets[asset.id] then
+								seenAssets[asset.id] = true
+								if #assetIds < ASSET_CAP then
+									assetIds[#assetIds + 1] = asset.id
+								else
+									assetTruncated = true
+								end
 							end
 						elseif asset.kind == "external" then
 							if #externalAssets < 200 then
@@ -457,6 +509,18 @@ function SIP.scan()
 							end
 						end
 					end
+				end
+			end
+		end
+	end
+
+	for _, root in ipairs(game:GetChildren()) do
+		if not skipServices[root.ClassName] then
+			visit(root)
+			local ok, list = pcall(root.GetDescendants, root)
+			if ok then
+				for _, instance in ipairs(list) do
+					visit(instance)
 				end
 			end
 		end
@@ -481,7 +545,9 @@ function SIP.scan()
 
 	local services = {}
 	for _, service in ipairs(game:GetChildren()) do
-		services[#services + 1] = service.ClassName
+		if not skipServices[service.ClassName] then
+			services[#services + 1] = service.ClassName
+		end
 	end
 	table.sort(services)
 
@@ -498,18 +564,10 @@ function SIP.scan()
 		}
 	end
 
-	local placeName = game.Name
-	local placeOk, product = pcall(function()
-		return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
-	end)
-	if placeOk and type(product) == "table" and product.Name then
-		placeName = product.Name
-	end
-
 	return {
-		scanned = #descendantList,
+		scanned = scanned,
 		elapsedMs = math.floor((os.clock() - started) * 1000),
-		placeName = placeName,
+		placeName = resolvePlaceName(),
 		classes = trimmedClasses,
 		classTotal = (function()
 			local total = 0
@@ -650,6 +708,7 @@ function SIP.sources(clientId, timeout)
 		totalBytes = totalBytes,
 		largest = trimmed,
 		nameIndex = nameIndex,
+		scripts = scripts,
 	}
 end
 
@@ -977,14 +1036,12 @@ end
 SIP.Saver = {
 	order = { "saveinstance", "synsaveinstance" },
 	-- Upstream fallback. The official luau/ org repo 404s; this fork still serves
-	-- a working serializer. It self-executes on load and writes to the workspace.
+	-- a working serializer. Patched in memory for Content userdata, non-blocking
+	-- yields, and bridge scriptcache reuse so large places complete cleanly.
 	ussiUrl = "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/Tools/saveinstance_indented.luau",
-	ussiWait = 180,
+	ussiWait = 300,
 	nativeWait = 10,
-	-- The upstream serializer is slow, needs a source patch for Content
-	-- properties, and can stall a very large place past the bridge heartbeat.
-	-- Opt in when there is no native saver and you need the file anyway.
-	allowUssi = false,
+	allowUssi = true,
 }
 
 local function resolveSaver()
@@ -997,20 +1054,40 @@ local function resolveSaver()
 	return nil, nil
 end
 
-local function loadUssi(payload)
+local function loadUssi(payload, state)
 	local source = httpGet(SIP.Saver.ussiUrl)
 	if not source or source == "" then
 		return nil, "ussi fetch failed"
 	end
 
-	-- Current clients expose Content properties as Content userdata, not strings.
-	-- The upstream Content descriptor assumes a string and dies inside gsub, so
-	-- the source gets one narrow edit before it is compiled. Also convert the
-	-- trailing debug self-call into a return when present so our payload applies.
+	-- Patch 1: extract Content.Uri for modern Roblox Content userdata.
+	-- Patch 2: disable the glitch.me decompiler override (use scriptcache + native decompile).
+	-- Patch 3: yield periodically inside savehierarchy so large places never drop the WS heartbeat.
+	-- Patch 4: raise SaveCacheInterval so disk isn't rewritten every 5k buffer pieces.
+	-- Patch 5: return synsaveinstance instead of self-executing with __DEBUG_MODE.
 	local patches = 0
-	source = source:gsub("Descriptors%.string%(raw, true%)", function()
+	source = source:gsub(
+		'Content = function%(raw%)%s*return raw == "" and "<null></null>" or "<url>" %.%. Descriptors%.string%(raw, true%) %.%. "</url>"%s*end,',
+		function()
+			patches += 1
+			return 'Content = function(raw)\n\t\tif typeof(raw) == "Content" then raw = raw.Uri or "" elseif type(raw) ~= "string" then raw = tostring(raw) end\n\t\treturn raw == "" and "<null></null>" or "<url>" .. Descriptors.string(raw, true) .. "</url>"\n\tend,'
+		end
+	)
+	source = source:gsub("if request and getscriptbytecode then", function()
 		patches += 1
-		return "Descriptors.string(tostring(raw), true)"
+		return "if false and request and getscriptbytecode then"
+	end)
+	source = source:gsub("local function synsaveinstance%(CustomOptions%)%s*\r?\n\ttable%.clear%(SharedStrings%)", function()
+		patches += 1
+		return "local function synsaveinstance(CustomOptions)\n\tlocal __sipYield = 0\n\ttable.clear(SharedStrings)"
+	end)
+	source = source:gsub("for _, instance in Hierarchy do", function()
+		patches += 1
+		return "for _, instance in Hierarchy do\n\t\t\t__sipYield += 1\n\t\t\tif __sipYield % 400 == 0 then task.wait() end"
+	end)
+	source = source:gsub("SaveCacheInterval = 0x1600,", function()
+		patches += 1
+		return "SaveCacheInterval = 60000,"
 	end)
 	source = source:gsub("synsaveinstance%({%s*__DEBUG_MODE%s*=%s*true%s*}%)", function()
 		patches += 1
@@ -1024,37 +1101,55 @@ local function loadUssi(payload)
 	task.spawn(function()
 		local ok, res = pcall(fn)
 		if not ok then
-			warn("[SIP] ussi run failed: " .. tostring(res))
+			state.err = tostring(res)
+			state.done = true
+			warn("[SIP] ussi load failed: " .. state.err)
 			return
 		end
 		if type(res) == "function" then
 			local runOk, runErr = pcall(res, payload)
 			if not runOk then
-				warn("[SIP] ussi run failed: " .. tostring(runErr))
+				state.err = tostring(runErr)
+				warn("[SIP] ussi run failed: " .. state.err)
 			end
 		end
+		state.done = true
 	end)
 	return true, patches
 end
 
 local function dumpPayload(options)
+	local folder, place = exportPaths()
+	local filePath = options.FilePath or (folder .. "/" .. place)
+	local mode = options.Mode or SIP.Dump.Mode
+	local decompileFlag = if options.decompile == nil then SIP.Dump.decompile else options.decompile == true
+	local noscriptsFlag = if options.noscripts == nil then SIP.Dump.noscripts else options.noscripts == true
+	local showStatus = if options.showstatus == nil then SIP.Dump.showstatus else options.showstatus == true
+
 	local payload = {
-		Mode = options.Mode or SIP.Dump.Mode,
-		noscripts = options.noscripts == true,
+		Mode = mode,
+		mode = string.lower(tostring(mode)),
+		FilePath = filePath,
+		noscripts = noscriptsFlag,
 		nonscripts = options.nonscripts == true,
 		scriptcache = options.scriptcache ~= false,
-		decompile = options.decompile == true,
-		showstatus = options.showstatus ~= false,
+		decompile = decompileFlag,
+		Decompile = decompileFlag,
+		DecompileJobless = options.DecompileJobless == true,
+		showstatus = showStatus,
+		ShowStatus = showStatus,
+		ReadMe = options.ReadMe == true,
+		SaveCacheInterval = tonumber(options.SaveCacheInterval) or 60000,
 		DecompileTimeout = tonumber(options.DecompileTimeout) or SIP.Dump.DecompileTimeout,
 		IgnoreNotArchivable = if options.IgnoreNotArchivable == nil then SIP.Dump.IgnoreNotArchivable else options.IgnoreNotArchivable == true,
 		IgnoreDefaultProperties = if options.IgnoreDefaultProperties == nil then SIP.Dump.IgnoreDefaultProperties else options.IgnoreDefaultProperties == true,
-		IgnoreSpecialProperties = options.IgnoreSpecialProperties == true,
-		SavePlayers = options.SavePlayers == true,
+		IgnoreSpecialProperties = if options.IgnoreSpecialProperties == nil then SIP.Dump.IgnoreSpecialProperties else options.IgnoreSpecialProperties == true,
+		SavePlayers = if options.SavePlayers == nil then SIP.Dump.SavePlayers else options.SavePlayers == true,
 		RemovePlayerCharacters = if options.RemovePlayerCharacters == nil then SIP.Dump.RemovePlayerCharacters else options.RemovePlayerCharacters == true,
-		SaveNonCreatable = options.SaveNonCreatable == true,
-		NilInstances = options.NilInstances == true,
-		IsolateLocalPlayer = options.IsolateLocalPlayer == true,
-		IsolateStarterPlayer = options.IsolateStarterPlayer == true,
+		SaveNonCreatable = if options.SaveNonCreatable == nil then SIP.Dump.SaveNonCreatable else options.SaveNonCreatable == true,
+		NilInstances = if options.NilInstances == nil then SIP.Dump.NilInstances else options.NilInstances == true,
+		IsolateLocalPlayer = if options.IsolateLocalPlayer == nil then SIP.Dump.IsolateLocalPlayer else options.IsolateLocalPlayer == true,
+		IsolateStarterPlayer = if options.IsolateStarterPlayer == nil then SIP.Dump.IsolateStarterPlayer else options.IsolateStarterPlayer == true,
 	}
 
 	local ignore = coreGuiList()
@@ -1067,15 +1162,16 @@ local function dumpPayload(options)
 	end
 	payload.ignore = ignore
 
-	local ignoreList = table.clone(SIP.Dump.IgnoreList)
+	local ignoreList = coreGuiList()
+	for _, value in ipairs(SIP.Dump.IgnoreList) do
+		ignoreList[#ignoreList + 1] = value
+	end
 	if type(options.IgnoreList) == "table" then
 		for _, value in ipairs(options.IgnoreList) do
 			ignoreList[#ignoreList + 1] = value
 		end
 	end
-	if #ignoreList > 0 then
-		payload.IgnoreList = ignoreList
-	end
+	payload.IgnoreList = ignoreList
 
 	if type(options.DecompileIgnore) == "table" and #options.DecompileIgnore > 0 then
 		payload.DecompileIgnore = options.DecompileIgnore
@@ -1089,14 +1185,36 @@ end
 
 SIP.dumpPayload = dumpPayload
 
+local function checkDirectDump(filePath)
+	if not filePath or not FS.exists or not FS.read then
+		return nil
+	end
+	for _, ext in ipairs({ ".rbxlx", ".rbxl", ".rbxmx", ".rbxm" }) do
+		local full = filePath .. ext
+		local okExists, exists = pcall(FS.exists, full)
+		if okExists and exists then
+			local okRead, data = pcall(FS.read, full)
+			if okRead and type(data) == "string" then
+				return { path = full, bytes = #data }
+			end
+		end
+	end
+	return nil
+end
+
 function SIP.dump(options)
 	options = options or {}
+	local folder = exportPaths()
+	ensureDir(folder)
+
 	local before = dumpSignature()
 	local payload = dumpPayload(options)
+	local directBefore = checkDirectDump(payload.FilePath)
 	local started = os.clock()
 
 	local source, result, errorText, callOk
 	local patches = 0
+	local ussiState = nil
 	local saver, saverName = resolveSaver()
 	if saver then
 		source = saverName
@@ -1112,7 +1230,8 @@ function SIP.dump(options)
 		local allowUssi = if options.allowUssi ~= nil then options.allowUssi == true else SIP.Saver.allowUssi
 		if allowUssi then
 			source = "ussi"
-			local ok, extra = loadUssi(payload)
+			ussiState = { done = false, err = nil }
+			local ok, extra = loadUssi(payload, ussiState)
 			callOk = ok == true
 			if ok then
 				patches = extra
@@ -1125,19 +1244,31 @@ function SIP.dump(options)
 		end
 	end
 
-	-- Native savers finish in about a second on a big place; the remote one has
-	-- to fetch, decompile and serialize, so it gets the long leash. If the call
-	-- itself never happened there is nothing to wait for.
+	-- Native savers finish in about a second on a big place; USSI writes
+	-- incrementally so wait until its completion flag flips.
 	local after = before
 	if callOk then
 		local budget = if source == "ussi" then SIP.Saver.ussiWait else SIP.Saver.nativeWait
 		local deadline = os.clock() + math.max(3, budget)
 		while os.clock() < deadline do
 			task.wait(1)
-			after = dumpSignature()
-			if after ~= before then
-				break
+			if ussiState then
+				if ussiState.done then
+					if ussiState.err then
+						errorText = ussiState.err
+						callOk = false
+					end
+					break
+				end
+			else
+				after = dumpSignature()
+				if after ~= before then
+					break
+				end
 			end
+		end
+		if ussiState and not ussiState.done then
+			errorText = "ussi timed out before finishing write"
 		end
 	end
 	if after == before then
@@ -1145,6 +1276,12 @@ function SIP.dump(options)
 	end
 
 	local files = {}
+	local seenFile = {}
+	local directAfter = checkDirectDump(payload.FilePath)
+	if directAfter and (not directBefore or directBefore.bytes ~= directAfter.bytes or directBefore.path ~= directAfter.path) then
+		files[#files + 1] = directAfter
+		seenFile[directAfter.path] = true
+	end
 	if FS.list then
 		local known = {}
 		for entry in string.gmatch(before, "[^|]+") do
@@ -1155,8 +1292,9 @@ function SIP.dump(options)
 		end
 		for entry in string.gmatch(after, "[^|]+") do
 			local path, size = entry:match("^(.-)@(.+)$")
-			if path and known[path] ~= size then
+			if path and known[path] ~= size and not seenFile[path] then
 				files[#files + 1] = { path = path, bytes = tonumber(size) or 0 }
+				seenFile[path] = true
 			end
 		end
 	end
@@ -1186,16 +1324,9 @@ end
 
 -- ── output ────────────────────────────────────────────────────────────────
 
-local function sanitize(name)
-	local cleaned = name:gsub("[^%w%-_ ]", ""):gsub("%s+", "_")
-	if cleaned == "" then
-		cleaned = "place_" .. tostring(game.PlaceId)
-	end
-	return cleaned
-end
-
 local function baseName()
-	return ("sip_%s_%d"):format(sanitize(game.Name), game.PlaceId)
+	local folder = exportPaths()
+	return folder .. "/manifest"
 end
 
 local function writeFile(path, data)
@@ -1208,7 +1339,7 @@ end
 
 local function report(manifest, jsonPath)
 	local lines = {
-		("SaveInstance Pro %s — %s (%d)"):format(SIP.Version, sanitize(game.Name), game.PlaceId),
+		("SaveInstance Pro %s — %s (%d)"):format(SIP.Version, sanitize(resolvePlaceName()), game.PlaceId),
 		("scanned %d instances, %d classes in %d ms"):format(
 			manifest.inventory.scanned,
 			manifest.inventory.classTotal,
@@ -1346,6 +1477,147 @@ end
 
 SIP.last = nil
 
+local function hydrateBridgeScripts(clientId, scriptList, outFolder)
+	if type(scriptList) ~= "table" or #scriptList == 0 then
+		return 0, 0
+	end
+
+	local env = getgenv and getgenv() or _G
+	if type(env.scriptcache) ~= "table" then
+		env.scriptcache = {}
+	end
+	local cache = env.scriptcache
+
+	-- Index live script instances by DebugId (if exposed) and FullName.
+	local byDebugId, byFullName = {}, {}
+	local skip = { CoreGui = true, CorePackages = true }
+	local function registerScript(inst)
+		local okC, cls = pcall(function() return inst.ClassName end)
+		if not okC or (cls ~= "Script" and cls ~= "LocalScript" and cls ~= "ModuleScript") then
+			return
+		end
+		local okD, did = pcall(function() return inst:GetDebugId(0) end)
+		if okD and type(did) == "string" then
+			byDebugId[did] = inst
+		end
+		local okF, full = pcall(function() return inst:GetFullName() end)
+		if okF and type(full) == "string" then
+			local bucket = byFullName[full]
+			if not bucket then
+				bucket = {}
+				byFullName[full] = bucket
+			end
+			bucket[#bucket + 1] = inst
+		end
+	end
+
+	for _, root in ipairs(game:GetChildren()) do
+		if not skip[root.ClassName] then
+			local ok, list = pcall(root.GetDescendants, root)
+			if ok then
+				for _, d in ipairs(list) do
+					registerScript(d)
+				end
+			end
+		end
+	end
+	local getNil = resolve("getnilinstances")
+	if type(getNil) == "function" then
+		local ok, nils = pcall(getNil)
+		if ok and type(nils) == "table" then
+			for _, d in ipairs(nils) do
+				if typeof(d) == "Instance" then
+					registerScript(d)
+				end
+			end
+		end
+	end
+
+	-- Detect parent scripts that also contain child scripts so files use init.luau.
+	local pathSet, parentSet = {}, {}
+	for _, item in ipairs(scriptList) do
+		if type(item.path) == "string" then
+			pathSet[item.path] = true
+		end
+	end
+	for p in pairs(pathSet) do
+		local cur = p
+		while true do
+			local parent = cur:match("^(.+)%.[^%.]+$")
+			if not parent then
+				break
+			end
+			if pathSet[parent] then
+				parentSet[parent] = true
+			end
+			cur = parent
+		end
+	end
+
+	local scriptsRoot = outFolder .. "/scripts"
+	if FS.write then
+		ensureDir(scriptsRoot)
+	end
+
+	local usedPaths = {}
+	local written, cached = 0, 0
+	for idx, item in ipairs(scriptList) do
+		if idx % 20 == 0 then
+			task.wait()
+		end
+		local body = httpGet(SIP.Bridge.url .. "/api/scripts/source?clientId=" .. tostring(clientId) .. "&debugId=" .. tostring(item.debugId))
+		local decoded = if body then decodeJson(body) else nil
+		local src = if type(decoded) == "table" and type(decoded.source) == "string" then decoded.source else nil
+		if src then
+			local inst = byDebugId[item.debugId]
+			if inst then
+				cache[inst] = src
+				cached += 1
+			elseif byFullName[item.path] then
+				for _, matchInst in ipairs(byFullName[item.path]) do
+					cache[matchInst] = src
+					cached += 1
+				end
+			end
+
+			if FS.write then
+				local parts = {}
+				for seg in tostring(item.path):gmatch("[^%.]+") do
+					local clean = seg:gsub('[<>:"/\\|%?%*]', "_"):gsub("^%s+", ""):gsub("%s+$", "")
+					if clean == "" then clean = "item" end
+					parts[#parts + 1] = clean
+				end
+				if #parts == 0 then
+					parts[1] = "script"
+				end
+				local dirParts = {}
+				local fileBase
+				if parentSet[item.path] then
+					dirParts = parts
+					fileBase = "init"
+				else
+					for i = 1, #parts - 1 do
+						dirParts[i] = parts[i]
+					end
+					fileBase = parts[#parts]
+				end
+				local relDir = if #dirParts > 0 then (scriptsRoot .. "/" .. table.concat(dirParts, "/")) else scriptsRoot
+				ensureDir(relDir)
+				local fullPath = relDir .. "/" .. fileBase .. ".luau"
+				if usedPaths[fullPath] then
+					fullPath = relDir .. "/" .. fileBase .. "_" .. tostring(item.debugId):gsub("[^%w_-]", "_") .. ".luau"
+				end
+				usedPaths[fullPath] = true
+				if writeFile(fullPath, src) then
+					written += 1
+				end
+			end
+		end
+	end
+
+	return written, cached
+end
+
 function SIP.collectSources(clientId)
 	local client, clientErr = SIP.findClient()
 	local id = clientId or (client and client.clientId)
@@ -1358,6 +1630,13 @@ function SIP.collectSources(clientId)
 		return { ok = false, reason = mapErr, clientId = id }
 	end
 
+	local folder = exportPaths()
+	local writtenFiles, cachedScripts = 0, 0
+	if SIP.Bridge.writeScripts ~= false then
+		ensureDir(folder)
+		writtenFiles, cachedScripts = hydrateBridgeScripts(id, index.scripts, folder)
+	end
+
 	local result = {
 		ok = true,
 		clientId = id,
@@ -1367,10 +1646,13 @@ function SIP.collectSources(clientId)
 		totalBytes = index.totalBytes,
 		largest = index.largest,
 		archiveUrl = SIP.archiveUrl(id),
+		scriptsFolder = folder .. "/scripts",
+		writtenFiles = writtenFiles,
+		cachedScripts = cachedScripts,
 		nameIndex = index.nameIndex,
 	}
 	if SIP.Bridge.pullArchive then
-		result.archive = SIP.exportSources(id, baseName() .. "_scripts.zip")
+		result.archive = SIP.exportSources(id, folder .. "/scripts.zip")
 	end
 
 	return result
@@ -1497,12 +1779,16 @@ function SIP.sourcesOnly()
 end
 
 function SIP.run(presetName, overrides)
-	local preset = table.clone(SIP.Presets[presetName or "map"] or SIP.Presets.map)
+	local chosen = presetName or "full"
+	local preset = table.clone(SIP.Presets[chosen] or SIP.Presets.full)
 	if type(overrides) == "table" then
 		for key, value in pairs(overrides) do
 			preset[key] = value
 		end
 	end
+
+	local folder = exportPaths()
+	ensureDir(folder)
 
 	local caps = SIP.capabilities()
 	if not caps.ok then
@@ -1544,8 +1830,10 @@ function SIP.run(presetName, overrides)
 		version = SIP.Version,
 		createdAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
 		unixTime = os.time(),
+		folder = folder,
 		game = {
-			name = game.Name,
+			name = resolvePlaceName(),
+			internalName = game.Name,
 			placeId = game.PlaceId,
 			gameId = game.GameId,
 			jobId = game.JobId,
@@ -1553,7 +1841,7 @@ function SIP.run(presetName, overrides)
 			creatorType = tostring(game.CreatorType),
 			players = #game:GetService("Players"):GetPlayers(),
 		},
-		preset = presetName or "map",
+		preset = chosen,
 		sources = sources,
 		traffic = traffic,
 		inventory = inventory,
@@ -1566,7 +1854,7 @@ function SIP.run(presetName, overrides)
 
 	local jsonPath = nil
 	if FS.write then
-		jsonPath = baseName() .. ".report.json"
+		jsonPath = baseName() .. ".json"
 		if not writeFile(jsonPath, encode(manifest)) then
 			jsonPath = nil
 		end
