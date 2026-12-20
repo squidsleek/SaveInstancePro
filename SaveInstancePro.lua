@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	SaveInstance Pro — v1.5.0
+	SaveInstance Pro — v1.5.1
 	Decompile-first client-surface export for a Roblox client session.
 
 	Pipeline, in order:
@@ -37,7 +37,7 @@
 ]]
 
 local SIP = {}
-SIP.Version = "1.5.0"
+SIP.Version = "1.5.1"
 
 local ASSET_CAP = 5000
 local REMOTE_CAP = 2000
@@ -1035,13 +1035,13 @@ end
 -- one, and both are better than telling the user nothing happened.
 SIP.Saver = {
 	order = { "saveinstance", "synsaveinstance" },
-	-- Upstream fallback. The official luau/ org repo 404s; this fork still serves
-	-- a working serializer. Patched in memory for Content userdata, non-blocking
-	-- yields, and bridge scriptcache reuse so large places complete cleanly.
+	-- Upstream fallback. Off by default: the 66 KB serializer walks every
+	-- instance in memory, and on a 78k-instance place it hard-crashes the
+	-- client. Opt in only when you accept that risk.
 	ussiUrl = "https://raw.githubusercontent.com/rbxlx/UniversalSynSaveInstance/main/Tools/saveinstance_indented.luau",
 	ussiWait = 300,
 	nativeWait = 10,
-	allowUssi = true,
+	allowUssi = false,
 }
 
 local function resolveSaver()
@@ -1797,7 +1797,9 @@ function SIP.run(presetName, overrides)
 
 	local sources = nil
 	if preset.bridge ~= false then
+		print("[SIP] sources: waiting for bridge map")
 		sources = SIP.collectSources(preset.clientId)
+		print(("[SIP] sources: %s"):format(if sources.ok then ("%d scripts, %d KB"):format(sources.count, math.floor(sources.totalBytes / 1024)) else tostring(sources.reason)))
 		local useLocal = if preset.localSources ~= nil then preset.localSources == true else SIP.Local.enabled
 		if not sources.ok and useLocal then
 			local local_ = SIP.localSources(preset)
@@ -1811,6 +1813,7 @@ function SIP.run(presetName, overrides)
 
 	local traffic = nil
 	if preset.traffic then
+		print("[SIP] traffic: capturing")
 		traffic = SIP.traffic({
 			window = preset.trafficWindow,
 			sampleArgs = preset.sampleArgs,
@@ -1818,8 +1821,12 @@ function SIP.run(presetName, overrides)
 		joinOrigins(traffic, sources and sources.nameIndex or nil)
 	end
 
+	print("[SIP] scan: reading DataModel")
 	local inventory = SIP.scan()
+	print(("[SIP] scan: %d instances in %d ms"):format(inventory.scanned, inventory.elapsedMs))
+	print("[SIP] dump: running saver chain")
 	local dump = SIP.dump(preset)
+	print(("[SIP] dump: %s"):format(if dump.verified then "ok" else tostring(dump.error or dump.source)))
 
 	if sources then
 		sources.nameIndex = nil

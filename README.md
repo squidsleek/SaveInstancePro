@@ -23,11 +23,12 @@ remote.
 - A Roblox session connected through the bridge connector
 
 `saveinstance()` is *not* required. The dump stage falls back to the
-UniversalSynSaveInstance serializer when `SIP.Saver.allowUssi = true` and the
-executor ships no saver of its own (Nexomia exposes `decompile`, `getinstances`
-and `getnilinstances`, but no saver). That fallback is opt-in: it is slow, it
-needs one patch for modern `Content` properties, and on very large places it can
-stall the client thread long enough to drop the bridge heartbeat.
+UniversalSynSaveInstance serializer only when `SIP.Saver.allowUssi = true` and
+the executor ships no saver of its own (Nexomia exposes `decompile`,
+`getinstances` and `getnilinstances`, but no saver). That fallback is **off by
+default**: it needs patches for modern `Content` properties, it stalls the client
+thread, and on a 78k-instance place it hard-crashes the Roblox client. Leave it
+off unless you accept that risk on a smaller place.
 
 ## Load
 
@@ -148,3 +149,11 @@ Against a live session (Frieren Battlegrounds, 2026-12-10):
 - sources: 248 scripts, 9.9 MB decompiled, 0 empty
 - traffic: `WorldStream:FireServer` at 19 calls / 8s, origin resolved to `VoxelClient`
 - capabilities: `saveinstance` absent, `decompile` / `getinstances` / `getnilinstances` present
+
+Known crash (fixed in v1.5.1):
+
+- v1.5.0 shipped with `SIP.Saver.allowUssi = true`. On 2026-12-20 `SIP.run()` on
+  the same 78k-instance place invoked the USSI serializer and hard-crashed the
+  Roblox client (Crashpad dump, 1.84 GB used) about 42 seconds after connect.
+- v1.5.1 sets `allowUssi = false` by default and prints a `[SIP] <stage>` line
+  before every stage so any future failure names the stage that died.
