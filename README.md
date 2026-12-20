@@ -32,7 +32,7 @@ stall the client thread long enough to drop the bridge heartbeat.
 ## Load
 
 ```lua
-local SIP = loadstring(game:HttpGet("https://raw.githubusercontent.com/vpanx/SaveInstancePro/main/SaveInstancePro.lua"))()
+local SIP = loadstring(game:HttpGet("https://raw.githubusercontent.com/squidsleek/SaveInstancePro/main/SaveInstancePro.lua"))()
 SIP.run()
 ```
 
